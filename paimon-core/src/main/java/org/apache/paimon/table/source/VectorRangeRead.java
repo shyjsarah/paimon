@@ -22,19 +22,40 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.globalindex.DataEvolutionBatchScan;
+import org.apache.paimon.globalindex.DataEvolutionGlobalIndexCoverage;
+import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.GlobalIndexReadThreadPool;
 import org.apache.paimon.globalindex.GlobalIndexReader;
+import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.VectorSearchMetric;
+import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.predicate.And;
 import org.apache.paimon.predicate.BatchVectorRangeSearch;
+import org.apache.paimon.predicate.Between;
+import org.apache.paimon.predicate.CompoundPredicate;
+import org.apache.paimon.predicate.Equal;
+import org.apache.paimon.predicate.GreaterOrEqual;
+import org.apache.paimon.predicate.GreaterThan;
+import org.apache.paimon.predicate.In;
+import org.apache.paimon.predicate.IsNotNull;
+import org.apache.paimon.predicate.IsNull;
+import org.apache.paimon.predicate.LeafFunction;
+import org.apache.paimon.predicate.LeafPredicate;
+import org.apache.paimon.predicate.LessOrEqual;
+import org.apache.paimon.predicate.LessThan;
+import org.apache.paimon.predicate.NotEqual;
+import org.apache.paimon.predicate.NotIn;
+import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.StartsWith;
 import org.apache.paimon.predicate.VectorDistanceRange;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.ScoreRecordIterator;
@@ -62,10 +83,12 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_THREAD_NUM;
+import static org.apache.paimon.predicate.PredicateVisitor.collectFieldIds;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
@@ -121,8 +144,8 @@ public final class VectorRangeRead implements Serializable {
     public List<Task> plan() {
         DataEvolutionVectorScan.ScanPlan plan =
                 new DataEvolutionVectorScan(
-                                table, partitionFilter, null, vectorColumn, options, snapshot)
-                        .scanWithIndexFiles();
+                                table, partitionFilter, filter, vectorColumn, options, snapshot)
+                        .scanWithIndexFiles(false);
         if (plan.splits().isEmpty()) {
             return Collections.emptyList();
         }
@@ -185,7 +208,7 @@ public final class VectorRangeRead implements Serializable {
         float[] query = checkNotNull(vector, "Use searchBatch for a query batch.");
         return new RangeChunkReader<HitChunk>(
                 consumer ->
-                        searchBatch(
+                        searchBatchForProjection(
                                 task,
                                 new float[][] {query},
                                 (ordinal, ids, scores) ->
@@ -215,6 +238,54 @@ public final class VectorRangeRead implements Serializable {
             checkArgument(query.length == queries[0].length, "Query vector dimensions must match.");
         }
         new EvolutionRead(task).searchBatch(task, queries, consumer);
+    }
+
+    /**
+     * Searches a task for row projection. Coalesces pairs of adjacent chunks of the same query to
+     * reduce repeated data file reads when passed to {@link #createBatchReader}. Each callback
+     * contains at most twice {@link BatchVectorRangeSearch#CHUNK_SIZE} hits.
+     */
+    public void searchBatchForProjection(
+            Task task, float[][] queries, BatchVectorRangeSearch.Consumer consumer)
+            throws IOException {
+        ProjectionChunks chunks = new ProjectionChunks(consumer);
+        searchBatch(task, queries, chunks::accept);
+        chunks.flush();
+    }
+
+    private static final class ProjectionChunks {
+        private final BatchVectorRangeSearch.Consumer consumer;
+        @Nullable private HitChunk pending;
+        private int queryIndex;
+
+        private ProjectionChunks(BatchVectorRangeSearch.Consumer consumer) {
+            this.consumer = consumer;
+        }
+
+        private synchronized void accept(int query, long[] ids, float[] scores) throws IOException {
+            if (pending == null || queryIndex != query) {
+                flush();
+                pending = new HitChunk(ids, scores);
+                queryIndex = query;
+                return;
+            }
+            HitChunk first = pending;
+            pending = null;
+            long[] combinedIds = Arrays.copyOf(first.ids, first.ids.length + ids.length);
+            float[] combinedScores =
+                    Arrays.copyOf(first.scores, first.scores.length + scores.length);
+            System.arraycopy(ids, 0, combinedIds, first.ids.length, ids.length);
+            System.arraycopy(scores, 0, combinedScores, first.scores.length, scores.length);
+            consumer.accept(query, combinedIds, combinedScores);
+        }
+
+        private synchronized void flush() throws IOException {
+            if (pending != null) {
+                HitChunk chunk = pending;
+                pending = null;
+                consumer.accept(queryIndex, chunk.ids, chunk.scores);
+            }
+        }
     }
 
     /** Protects all tasks in one batch plan. The caller owns cleanup of the returned tag. */
@@ -265,6 +336,35 @@ public final class VectorRangeRead implements Serializable {
             scoresById.put(ids[i], scores[i]);
         }
         return ScoredGlobalIndexResult.create(bitmap, scoresById::get);
+    }
+
+    private static boolean isExactBTreePredicate(Predicate predicate) {
+        if (predicate instanceof CompoundPredicate) {
+            CompoundPredicate compound = (CompoundPredicate) predicate;
+            return (compound.function() instanceof And || compound.function() instanceof Or)
+                    && compound.children().stream()
+                            .allMatch(VectorRangeRead::isExactBTreePredicate);
+        }
+        if (!(predicate instanceof LeafPredicate)) {
+            return false;
+        }
+        LeafPredicate leaf = (LeafPredicate) predicate;
+        LeafFunction function = leaf.function();
+        // The global index evaluator may skip unsupported conjuncts, including on the same field.
+        // Only pass operations that a standalone B-tree evaluates exactly.
+        return leaf.fieldRefOptional().isPresent()
+                && (function instanceof Equal
+                        || function instanceof NotEqual
+                        || function instanceof LessThan
+                        || function instanceof LessOrEqual
+                        || function instanceof GreaterThan
+                        || function instanceof GreaterOrEqual
+                        || function instanceof Between
+                        || function instanceof In
+                        || function instanceof NotIn
+                        || function instanceof IsNull
+                        || function instanceof IsNotNull
+                        || function instanceof StartsWith);
     }
 
     /** A work item with its original snapshot and metadata, ready for executor serialization. */
@@ -501,6 +601,11 @@ public final class VectorRangeRead implements Serializable {
                 candidates = new RoaringNavigableMap64();
                 candidates.addRange(range);
             }
+            RoaringNavigableMap64 indexedMatches = exactScalarMatches(index, range);
+            if (indexedMatches != null) {
+                return new IndexCandidates(
+                        RoaringNavigableMap64.and(candidates, indexedMatches), null);
+            }
             List<Split> fileSplits =
                     task.fileGroups(VectorRangeRead.this.table, partitionFilter).stream()
                             .map(group -> group.split)
@@ -509,6 +614,44 @@ public final class VectorRangeRead implements Serializable {
                     new FilteredRowIdReader(table, planSnapshot, partitionFilter, filter)
                             .matchingRowIds(candidates, fileSplits);
             return new IndexCandidates(matches, null);
+        }
+
+        @Nullable
+        private RoaringNavigableMap64 exactScalarMatches(
+                IndexVectorSearchSplit index, Range range) {
+            if (index.scalarIndexFiles().isEmpty() || !isExactBTreePredicate(filter)) {
+                return null;
+            }
+            List<IndexFileMeta> btrees =
+                    index.scalarIndexFiles().stream()
+                            .filter(
+                                    file ->
+                                            BTreeGlobalIndexerFactory.IDENTIFIER.equals(
+                                                    file.indexType()))
+                            .filter(file -> file.globalIndexMeta().getIndexedFieldIds().size() == 1)
+                            .collect(Collectors.toList());
+            CoreOptions.GlobalIndexSearchMode mode = CoreOptions.GlobalIndexSearchMode.DETAIL;
+            DataEvolutionGlobalIndexCoverage coverage =
+                    new DataEvolutionGlobalIndexCoverage(
+                            table, planSnapshot, partitionFilter, btrees, mode);
+            if (!coverage.unindexedRanges(
+                            collectFieldIds(table.rowType(), filter),
+                            Collections.singletonList(range))
+                    .isEmpty()) {
+                return null;
+            }
+
+            Optional<DataEvolutionGlobalIndexScanner> scanner =
+                    DataEvolutionGlobalIndexScanner.createForScalarFilters(
+                            table, planSnapshot, partitionFilter, btrees, mode);
+            if (!scanner.isPresent()) {
+                return null;
+            }
+            try (DataEvolutionGlobalIndexScanner closeable = scanner.get()) {
+                return closeable.scan(filter).map(GlobalIndexResult::results).orElse(null);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
         }
 
         private void scanBatch(

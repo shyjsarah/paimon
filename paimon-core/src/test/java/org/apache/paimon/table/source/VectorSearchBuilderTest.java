@@ -27,6 +27,8 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.GlobalIndexMultiColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexResult;
@@ -86,6 +88,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.util.ArrayList;
@@ -249,6 +252,21 @@ public class VectorSearchBuilderTest extends TableTestBase {
         }
         assertThat(matched.getLongCardinality()).isEqualTo(stored.length);
         assertThat(chunks.get()).isGreaterThan(1);
+        AtomicInteger projectedChunks = new AtomicInteger();
+        AtomicInteger projectedRows = new AtomicInteger();
+        for (VectorRangeRead.Task task : workerRead.plan()) {
+            workerRead.searchBatchForProjection(
+                    task,
+                    new float[][] {{0, 0}, {1, 0}},
+                    (query, ids, scores) -> {
+                        assertThat(query).isZero();
+                        assertThat(scores).hasSameSizeAs(ids);
+                        projectedChunks.incrementAndGet();
+                        projectedRows.addAndGet(ids.length);
+                    });
+        }
+        assertThat(projectedChunks.get()).isOne();
+        assertThat(projectedRows.get()).isEqualTo(stored.length);
         assertThat(
                         table.newVectorSearchBuilder()
                                 .withVectorColumn(VECTOR_FIELD_NAME)
@@ -326,6 +344,82 @@ public class VectorSearchBuilderTest extends TableTestBase {
         }
         assertThat(rows.get()).isEqualTo(4100);
         assertThat(table.tagManager().tagCount()).isEqualTo(tagsBefore + 1);
+    }
+
+    @Test
+    public void testRangeProjectionMergesChunksThatHitTheSameFile() throws Exception {
+        catalog.createTable(identifier(), schemaDefault(), false);
+        FileStoreTable original = getTableDefault();
+        float[][] vectors = new float[4100][2];
+        for (int i = 0; i < vectors.length; i++) {
+            vectors[i][0] = i % 2;
+        }
+        writeVectors(original, vectors);
+        AtomicInteger dataFileOpens = new AtomicInteger();
+        LocalFileIO countingIO =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path path) throws IOException {
+                        if (path.getName().endsWith(".parquet")) {
+                            dataFileOpens.incrementAndGet();
+                        }
+                        return super.newInputStream(path);
+                    }
+                };
+        FileStoreTable table = FileStoreTableFactory.create(countingIO, original.location());
+        VectorRangeRead read =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withVector(new float[] {0, 0})
+                        .newVectorRangeRead(atMost(1));
+        List<VectorRangeRead.Task> tasks = read.plan();
+        assertThat(tasks).hasSize(1);
+        VectorRangeRead.Task task = tasks.get(0);
+        RowType projection = table.rowType().project(Collections.singletonList("id"));
+
+        long[] rowIds = new long[vectors.length];
+        float[] scores = new float[vectors.length];
+        AtomicInteger chunks = new AtomicInteger();
+        dataFileOpens.set(0);
+        read.searchBatch(
+                task,
+                new float[][] {{0, 0}},
+                (ordinal, ids, chunkScores) -> {
+                    chunks.incrementAndGet();
+                    for (int i = 0; i < ids.length; i++) {
+                        int id = (int) ids[i];
+                        rowIds[id] = id;
+                        scores[id] = chunkScores[i];
+                    }
+                });
+        assertThat(chunks.get()).isEqualTo(2);
+        int scanOpens = dataFileOpens.getAndSet(0);
+        try (RecordReader<InternalRow> reader =
+                read.createBatchReader(task, rowIds, scores, projection)) {
+            reader.forEachRemaining(row -> {});
+        }
+        int projectionOpens = dataFileOpens.getAndSet(0);
+        assertThat(projectionOpens).isPositive();
+
+        Map<Integer, Float> projected = new HashMap<>();
+        try (RecordReader<InternalRow> reader = read.createReader(task, projection)) {
+            ScoreRecordIterator<InternalRow> batch;
+            while ((batch = (ScoreRecordIterator<InternalRow>) reader.readBatch()) != null) {
+                try {
+                    InternalRow row;
+                    while ((row = batch.next()) != null) {
+                        assertThat(projected.put(row.getInt(0), batch.returnedScore())).isNull();
+                    }
+                } finally {
+                    batch.releaseBatch();
+                }
+            }
+        }
+        assertThat(projected).hasSize(vectors.length);
+        for (int i = 0; i < scores.length; i++) {
+            assertThat(projected).containsEntry(i, scores[i]);
+        }
+        assertThat(dataFileOpens.get()).isEqualTo(scanOpens + projectionOpens);
     }
 
     @Test

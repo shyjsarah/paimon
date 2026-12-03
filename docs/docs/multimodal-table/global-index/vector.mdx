@@ -440,9 +440,10 @@ for (VectorRangeRead.Task task : rangeRead.plan()) {
 ```
 
 Each task reads from the snapshot selected during planning. Engines can distribute these tasks
-to workers. For batch queries, `searchBatch` calls back with the zero-based index of the input
-query and a chunk of row IDs and scores. Use `createBatchReader` when the query also needs
-table columns.
+to workers. For batch queries that only need row IDs and scores, use `searchBatch`, which emits
+up to 4,096 hits per callback. When reading table columns, use `searchBatchForProjection` with
+`createBatchReader`. It can combine two adjacent chunks for the same input query, which lets a
+single projection reader handle both chunks. Both callbacks provide the zero-based query index.
 
 ```java
 float[][] queries = {{1.0f, 2.0f, 3.0f}, {3.0f, 2.0f, 1.0f}};
@@ -451,7 +452,7 @@ VectorRangeRead batchRead = table.newVectorSearchBuilder()
         .newBatchVectorRangeRead(VectorDistanceRange.atMost(0.2));
 
 for (VectorRangeRead.Task task : batchRead.plan()) {
-    batchRead.searchBatch(task, queries, (queryIndex, rowIds, scores) -> {
+    batchRead.searchBatchForProjection(task, queries, (queryIndex, rowIds, scores) -> {
         try (RecordReader<InternalRow> rows =
                 batchRead.createBatchReader(task, rowIds, scores, projection)) {
             rows.forEachRemaining(row -> System.out.println(queryIndex + ": " + row.getInt(0)));

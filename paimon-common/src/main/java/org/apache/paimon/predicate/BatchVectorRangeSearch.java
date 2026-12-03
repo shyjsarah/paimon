@@ -77,7 +77,7 @@ public final class BatchVectorRangeSearch {
                         VectorSearchUtils.offsetRowIds(includeRowIds, from, to));
     }
 
-    /** Receives owned columns for up to {@link #CHUNK_SIZE} hits of the given query. */
+    /** Receives owned columns of hits for the given query. */
     @FunctionalInterface
     public interface Consumer {
 

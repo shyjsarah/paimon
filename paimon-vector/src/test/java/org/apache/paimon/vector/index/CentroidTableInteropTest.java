@@ -24,6 +24,9 @@ import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
+import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
+import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
+import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
@@ -43,12 +46,14 @@ import org.apache.paimon.table.source.VectorScan;
 import org.apache.paimon.table.source.VectorSearchBuilder;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.CompatibilityTestUtils;
+import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.DataInputStream;
 import java.io.IOException;
@@ -201,6 +206,76 @@ class CentroidTableInteropTest {
         assertThat(hits.get(0)).contains(0L);
         assertThat(hits.get(1)).containsExactlyInAnyOrderElementsOf(hits.get(0));
         assertThat(hits.get(2)).containsExactlyInAnyOrderElementsOf(hits.get(0));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void rangeUsesStandaloneBTreeWhenItCoversTheVectorTask(boolean fullCoverage) throws Exception {
+        FileStoreTable table = FileStoreTableFactory.create(fileIO, tablePath("centroid_metrics"));
+        Range vectorRange =
+                indexFiles(table, "cos", "ivf-flat").stream()
+                        .filter(CentroidIndexMeta::isRoutingModel)
+                        .findFirst()
+                        .get()
+                        .globalIndexMeta()
+                        .rowRange();
+        Range coverage =
+                new Range(fullCoverage ? vectorRange.from : vectorRange.from + 1, vectorRange.to);
+        GlobalIndexSingleColumnWriter writer =
+                (GlobalIndexSingleColumnWriter)
+                        GlobalIndexBuilderUtils.createIndexWriter(
+                                table,
+                                BTreeGlobalIndexerFactory.IDENTIFIER,
+                                Collections.singletonList(table.rowType().getField("id")),
+                                table.coreOptions().toConfiguration());
+        for (long rowId = coverage.from; rowId <= coverage.to; rowId++) {
+            writer.write((int) rowId, rowId - coverage.from);
+        }
+        List<IndexFileMeta> scalarFiles =
+                GlobalIndexBuilderUtils.toIndexFileMetas(
+                        fileIO,
+                        table.coreOptions(),
+                        coverage,
+                        table.rowType().getField("id").id(),
+                        BTreeGlobalIndexerFactory.IDENTIFIER,
+                        writer.finish());
+        try (TableCommitImpl commit = table.newCommit("standalone-btree")) {
+            commit.commit(
+                    Collections.singletonList(
+                            new CommitMessageImpl(
+                                    BinaryRow.EMPTY_ROW,
+                                    0,
+                                    null,
+                                    DataIncrement.indexIncrement(scalarFiles),
+                                    CompactIncrement.emptyIncrement())));
+        }
+
+        Predicate filter =
+                new PredicateBuilder(table.rowType())
+                        .equal(table.rowType().getFieldIndex("id"), (int) vectorRange.from);
+        VectorRangeRead read =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn("cos")
+                        .withFilter(filter)
+                        .newBatchVectorRangeRead(atMost(Float.MAX_VALUE));
+        List<Long> hits = new ArrayList<>();
+        List<VectorRangeRead.Task> tasks = read.plan();
+        assertThat(tasks).hasSize(1);
+        int opensBeforeSearch = fileIO.dataFileOpens.get();
+        read.searchBatch(
+                tasks.get(0),
+                new float[][] {{1, 0}},
+                (query, rowIds, scores) -> {
+                    for (long rowId : rowIds) {
+                        hits.add(rowId);
+                    }
+                });
+        assertThat(hits).containsExactly(vectorRange.from);
+        if (fullCoverage) {
+            assertThat(fileIO.dataFileOpens.get()).isEqualTo(opensBeforeSearch);
+        } else {
+            assertThat(fileIO.dataFileOpens.get()).isGreaterThan(opensBeforeSearch);
+        }
     }
 
     private Path tablePath(String table) {

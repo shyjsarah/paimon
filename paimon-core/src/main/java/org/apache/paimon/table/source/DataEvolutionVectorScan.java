@@ -104,6 +104,11 @@ public class DataEvolutionVectorScan implements VectorScan {
     }
 
     ScanPlan scanWithIndexFiles() {
+        return scanWithIndexFiles(true);
+    }
+
+    // Range searches use scalar indexes for filtering without changing vector index coverage.
+    ScanPlan scanWithIndexFiles(boolean planScalarFallback) {
         checkArgument(
                 table.coreOptions().startupMode() != CoreOptions.StartupMode.LATEST_DELTA,
                 "Data Evolution vector search does not support scan.mode 'latest-delta'.");
@@ -183,7 +188,8 @@ public class DataEvolutionVectorScan implements VectorScan {
             }
             Range range = entry.getKey().getLeft();
             indexedRanges.add(range);
-            if (!scalarFiles.isEmpty()
+            if (planScalarFallback
+                    && !scalarFiles.isEmpty()
                     && CentroidBitmapFilter.create(table, filter, files, bitmapBuildSchemas)
                             != null) {
                 bitmapCoverage.add(range);
@@ -205,7 +211,7 @@ public class DataEvolutionVectorScan implements VectorScan {
                                 Collections.emptyList(),
                                 vectorSearchMode)
                         .unindexedRangesFromCoverage(vectorCoverage, null);
-        if (filter != null) {
+        if (planScalarFallback && filter != null) {
             List<Range> scalarUnindexedRanges =
                     scalarUnindexedRanges(
                             snapshot,
@@ -230,7 +236,7 @@ public class DataEvolutionVectorScan implements VectorScan {
         }
         if (!rawRowRanges.isEmpty()) {
             List<IndexFileMeta> rawScalarFiles = Collections.emptyList();
-            if (!scalarFiles.isEmpty()) {
+            if (planScalarFallback && !scalarFiles.isEmpty()) {
                 RowRangeIndex raw = RowRangeIndex.create(rawRowRanges);
                 rawScalarFiles =
                         scalarFiles.stream()
