@@ -338,21 +338,21 @@ public final class VectorRangeRead implements Serializable {
         return ScoredGlobalIndexResult.create(bitmap, scoresById::get);
     }
 
-    private static boolean isExactBTreePredicate(Predicate predicate) {
+    private static boolean isExactBTreePredicate(Predicate predicate, RowType rowType) {
         if (predicate instanceof CompoundPredicate) {
             CompoundPredicate compound = (CompoundPredicate) predicate;
             return (compound.function() instanceof And || compound.function() instanceof Or)
                     && compound.children().stream()
-                            .allMatch(VectorRangeRead::isExactBTreePredicate);
+                            .allMatch(child -> isExactBTreePredicate(child, rowType));
         }
         if (!(predicate instanceof LeafPredicate)) {
             return false;
         }
         LeafPredicate leaf = (LeafPredicate) predicate;
         LeafFunction function = leaf.function();
-        // The global index evaluator may skip unsupported conjuncts, including on the same field.
-        // Only pass operations that a standalone B-tree evaluates exactly.
-        return leaf.fieldRefOptional().isPresent()
+        return leaf.fieldRefOptional()
+                        .map(field -> rowType.containsField(field.name()))
+                        .orElse(false)
                 && (function instanceof Equal
                         || function instanceof NotEqual
                         || function instanceof LessThan
@@ -365,6 +365,30 @@ public final class VectorRangeRead implements Serializable {
                         || function instanceof IsNull
                         || function instanceof IsNotNull
                         || function instanceof StartsWith);
+    }
+
+    @Nullable
+    private static GlobalIndexResult completeBTreeMatches(
+            DataEvolutionGlobalIndexScanner scanner, Predicate predicate) {
+        if (!(predicate instanceof CompoundPredicate)) {
+            return scanner.scan(predicate).orElse(null);
+        }
+        CompoundPredicate compound = (CompoundPredicate) predicate;
+        boolean union = compound.function() instanceof Or;
+        GlobalIndexResult matches = null;
+        for (Predicate child : compound.children()) {
+            // A candidate scan can skip an AND operand. Require an index answer for every child.
+            GlobalIndexResult childMatches = completeBTreeMatches(scanner, child);
+            if (childMatches == null) {
+                return null;
+            }
+            if (matches == null) {
+                matches = childMatches;
+            } else {
+                matches = union ? matches.or(childMatches) : matches.and(childMatches);
+            }
+        }
+        return matches;
     }
 
     /** A work item with its original snapshot and metadata, ready for executor serialization. */
@@ -619,24 +643,35 @@ public final class VectorRangeRead implements Serializable {
         @Nullable
         private RoaringNavigableMap64 exactScalarMatches(
                 IndexVectorSearchSplit index, Range range) {
-            if (index.scalarIndexFiles().isEmpty() || !isExactBTreePredicate(filter)) {
+            RowType rowType = table.rowType();
+            if (index.scalarIndexFiles().isEmpty() || !isExactBTreePredicate(filter, rowType)) {
                 return null;
             }
+            // Only scan index ranges owned by this task. A wider index would repeat the same
+            // lookup in every intersecting task.
             List<IndexFileMeta> btrees =
                     index.scalarIndexFiles().stream()
                             .filter(
                                     file ->
                                             BTreeGlobalIndexerFactory.IDENTIFIER.equals(
                                                     file.indexType()))
-                            .filter(file -> file.globalIndexMeta().getIndexedFieldIds().size() == 1)
+                            .filter(
+                                    file -> {
+                                        GlobalIndexMeta meta = file.globalIndexMeta();
+                                        return meta.getIndexedFieldIds().size() == 1
+                                                && meta.rowRangeStart() >= range.from
+                                                && meta.rowRangeEnd() <= range.to;
+                                    })
                             .collect(Collectors.toList());
+            if (btrees.isEmpty()) {
+                return null;
+            }
             CoreOptions.GlobalIndexSearchMode mode = CoreOptions.GlobalIndexSearchMode.DETAIL;
             DataEvolutionGlobalIndexCoverage coverage =
                     new DataEvolutionGlobalIndexCoverage(
                             table, planSnapshot, partitionFilter, btrees, mode);
             if (!coverage.unindexedRanges(
-                            collectFieldIds(table.rowType(), filter),
-                            Collections.singletonList(range))
+                            collectFieldIds(rowType, filter), Collections.singletonList(range))
                     .isEmpty()) {
                 return null;
             }
@@ -648,7 +683,8 @@ public final class VectorRangeRead implements Serializable {
                 return null;
             }
             try (DataEvolutionGlobalIndexScanner closeable = scanner.get()) {
-                return closeable.scan(filter).map(GlobalIndexResult::results).orElse(null);
+                GlobalIndexResult matches = completeBTreeMatches(closeable, filter);
+                return matches == null ? null : matches.results();
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }

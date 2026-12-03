@@ -18,7 +18,10 @@
 
 package org.apache.paimon.vector.index;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
@@ -38,6 +41,10 @@ import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.SpecialFields;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.RawVectorSearchSplit;
@@ -45,6 +52,7 @@ import org.apache.paimon.table.source.VectorRangeRead;
 import org.apache.paimon.table.source.VectorScan;
 import org.apache.paimon.table.source.VectorSearchBuilder;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CompatibilityTestUtils;
 import org.apache.paimon.utils.Range;
 
@@ -64,11 +72,14 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
+import static org.apache.paimon.globalindex.btree.BTreeIndexOptions.BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE;
 import static org.apache.paimon.predicate.VectorDistanceRange.atMost;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -212,15 +223,96 @@ class CentroidTableInteropTest {
     @ValueSource(booleans = {true, false})
     void rangeUsesStandaloneBTreeWhenItCoversTheVectorTask(boolean fullCoverage) throws Exception {
         FileStoreTable table = FileStoreTableFactory.create(fileIO, tablePath("centroid_metrics"));
-        Range vectorRange =
-                indexFiles(table, "cos", "ivf-flat").stream()
-                        .filter(CentroidIndexMeta::isRoutingModel)
-                        .findFirst()
-                        .get()
-                        .globalIndexMeta()
-                        .rowRange();
+        Range vectorRange = cosineVectorRange(table);
         Range coverage =
                 new Range(fullCoverage ? vectorRange.from : vectorRange.from + 1, vectorRange.to);
+        commitIdBTree(table, coverage);
+        PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+        int id = table.rowType().getFieldIndex("id");
+        Predicate filter = predicates.equal(id, (int) vectorRange.from);
+        int opensBeforeSearch = fileIO.dataFileOpens.get();
+        assertThat(cosineRangeMatches(table, filter)).containsExactly(vectorRange.from);
+        if (fullCoverage) {
+            Predicate conjunction =
+                    PredicateBuilder.and(filter, predicates.lessOrEqual(id, (int) vectorRange.to));
+            assertThat(cosineRangeMatches(table, conjunction)).containsExactly(vectorRange.from);
+            assertThat(fileIO.dataFileOpens.get()).isEqualTo(opensBeforeSearch);
+        } else {
+            assertThat(fileIO.dataFileOpens.get()).isGreaterThan(opensBeforeSearch);
+        }
+    }
+
+    @Test
+    void rangeFallsBackWhenBTreeDeclinesAConjunct() throws Exception {
+        FileStoreTable table = FileStoreTableFactory.create(fileIO, tablePath("centroid_metrics"));
+        Range range = cosineVectorRange(table);
+        commitIdBTree(table, range);
+        FileStoreTable noFallbackScan =
+                table.copy(
+                        Collections.singletonMap(BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE.key(), "0 b"));
+        PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+        int id = table.rowType().getFieldIndex("id");
+        Predicate filter =
+                PredicateBuilder.and(
+                        predicates.equal(id, (int) range.from),
+                        predicates.greaterThan(id, (int) range.to));
+        assertThat(cosineRangeMatches(noFallbackScan, filter)).isEmpty();
+    }
+
+    @Test
+    void rangeFallsBackForRowIdPredicatesWithStandaloneBTree() throws Exception {
+        FileStoreTable table = FileStoreTableFactory.create(fileIO, tablePath("centroid_metrics"));
+        Range range = cosineVectorRange(table);
+        commitIdBTree(table, range);
+        RowType rowType = SpecialFields.rowTypeWithRowId(table.rowType());
+        PredicateBuilder predicates = new PredicateBuilder(rowType);
+        Predicate filter =
+                PredicateBuilder.and(
+                        predicates.greaterOrEqual(rowType.getFieldIndex("id"), (int) range.from),
+                        predicates.equal(
+                                rowType.getFieldIndex(SpecialFields.ROW_ID.name()), range.from));
+        assertThat(cosineRangeMatches(table, filter)).containsExactly(range.from);
+    }
+
+    @Test
+    void rangeDoesNotScanABTreeCoveringRowsOutsideTheTask() throws Exception {
+        FileStoreTable table = FileStoreTableFactory.create(fileIO, tablePath("centroid_metrics"));
+        Range range = cosineVectorRange(table);
+        long nextRowId = table.snapshotManager().latestSnapshot().nextRowId();
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(
+                    GenericRow.of(
+                            (int) nextRowId, null, new GenericArray(new float[] {1, 0}), null));
+            commit.commit(write.prepareCommit());
+        }
+        commitIdBTree(table, new Range(range.from, nextRowId));
+
+        FileStoreTable indexedOnly =
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.VECTOR_INDEX_SEARCH_MODE.key(), "fast"));
+        Predicate filter =
+                new PredicateBuilder(table.rowType())
+                        .equal(table.rowType().getFieldIndex("id"), (int) range.from);
+        int opensBeforeSearch = fileIO.dataFileOpens.get();
+        int indexOpensBeforeSearch = fileIO.btreeFileOpens.get();
+        assertThat(cosineRangeMatches(indexedOnly, filter)).containsExactly(range.from);
+        assertThat(fileIO.dataFileOpens.get()).isGreaterThan(opensBeforeSearch);
+        assertThat(fileIO.btreeFileOpens.get()).isEqualTo(indexOpensBeforeSearch);
+    }
+
+    private static Range cosineVectorRange(FileStoreTable table) {
+        return indexFiles(table, "cos", "ivf-flat").stream()
+                .filter(CentroidIndexMeta::isRoutingModel)
+                .findFirst()
+                .get()
+                .globalIndexMeta()
+                .rowRange();
+    }
+
+    private void commitIdBTree(FileStoreTable table, Range coverage) throws Exception {
         GlobalIndexSingleColumnWriter writer =
                 (GlobalIndexSingleColumnWriter)
                         GlobalIndexBuilderUtils.createIndexWriter(
@@ -239,6 +331,7 @@ class CentroidTableInteropTest {
                         table.rowType().getField("id").id(),
                         BTreeGlobalIndexerFactory.IDENTIFIER,
                         writer.finish());
+        scalarFiles.forEach(file -> fileIO.btreeFileNames.add(file.fileName()));
         try (TableCommitImpl commit = table.newCommit("standalone-btree")) {
             commit.commit(
                     Collections.singletonList(
@@ -249,10 +342,10 @@ class CentroidTableInteropTest {
                                     DataIncrement.indexIncrement(scalarFiles),
                                     CompactIncrement.emptyIncrement())));
         }
+    }
 
-        Predicate filter =
-                new PredicateBuilder(table.rowType())
-                        .equal(table.rowType().getFieldIndex("id"), (int) vectorRange.from);
+    private static List<Long> cosineRangeMatches(FileStoreTable table, Predicate filter)
+            throws IOException {
         VectorRangeRead read =
                 table.newVectorSearchBuilder()
                         .withVectorColumn("cos")
@@ -261,7 +354,6 @@ class CentroidTableInteropTest {
         List<Long> hits = new ArrayList<>();
         List<VectorRangeRead.Task> tasks = read.plan();
         assertThat(tasks).hasSize(1);
-        int opensBeforeSearch = fileIO.dataFileOpens.get();
         read.searchBatch(
                 tasks.get(0),
                 new float[][] {{1, 0}},
@@ -270,12 +362,7 @@ class CentroidTableInteropTest {
                         hits.add(rowId);
                     }
                 });
-        assertThat(hits).containsExactly(vectorRange.from);
-        if (fullCoverage) {
-            assertThat(fileIO.dataFileOpens.get()).isEqualTo(opensBeforeSearch);
-        } else {
-            assertThat(fileIO.dataFileOpens.get()).isGreaterThan(opensBeforeSearch);
-        }
+        return hits;
     }
 
     private Path tablePath(String table) {
@@ -392,11 +479,16 @@ class CentroidTableInteropTest {
 
     private static final class CountingFileIO extends LocalFileIO {
         private final AtomicInteger dataFileOpens = new AtomicInteger();
+        private final Set<String> btreeFileNames = new HashSet<>();
+        private final AtomicInteger btreeFileOpens = new AtomicInteger();
 
         @Override
         public SeekableInputStream newInputStream(Path path) throws IOException {
             if (path.getName().endsWith(".parquet")) {
                 dataFileOpens.incrementAndGet();
+            }
+            if (btreeFileNames.contains(path.getName())) {
+                btreeFileOpens.incrementAndGet();
             }
             return super.newInputStream(path);
         }
